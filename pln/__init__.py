@@ -46,11 +46,13 @@ class PLNModule:
         from pln.query.reasoner        import PLNReasoner
         from pln.writer.pln_writer     import PLNWriter
 
-        from pln.scope import species_compatible
+        from pln.scope import species_compatible, types_fit
         self._adapter  = MeTTaAdapter(confidence=self._cfg.min_confidence,
                                       weights={'predicted': self._cfg.predicted_weight, 'cited': self._cfg.cited_weight})
         self._forward  = ForwardChainer(self._cfg)
         self._forward.compatible = species_compatible
+        self._forward.type_fits = types_fit
+        self._forward.entity_type = lambda term: self._adapter.entities.get(term, {}).get('type', '')
         self._resolver = IdentityResolver(self._cfg)
         self._writer   = PLNWriter()
 
@@ -274,8 +276,8 @@ class PLNModule:
         from pln.chaining.forward_chainer import _proof_parts
         from pln.bridge.metta_adapter import _make_atom_name
         name = "inferred_" + _make_atom_name(answer['predicate'], answer['subject'], answer['object'])
-        if name in self._backward_found:
-            return
+        if name in self._backward_found or self._forward.relabel(answer['proof']):   # a restated fact is answered,
+            return                                                                    # not listed as inferred
         rule, premises = _proof_parts(answer['proof']) or ('', [])
         self._backward_found[name] = {
             'atom': f"(: {name} ({answer['predicate']} {answer['subject']} {answer['object']}) "
