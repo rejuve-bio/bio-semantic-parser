@@ -1,7 +1,7 @@
 """Routes: Export data from query results and unified KG.
 
 POST /api/export/subgraph  — export subgraph query results
-POST /api/export/unified   — export full unified KG
+POST /api/export/unified   — export full unified KG (format "atomspace": nodes, edges and PLN atoms as a zip)
 """
 import csv
 import io
@@ -68,6 +68,80 @@ def _zip_metta(rows: list) -> bytes:
 
     content = "\n".join(lines) + "\n"
     return content.encode("utf-8")
+
+
+_ATOMSPACE_README = """\
+kg/   The knowledge graph in MeTTa, one folder per entity type.
+      nodes_<type>.metta  each entity: (<type> <ID>), with (name ...), (id_source ...), (node_source_url ...) and
+                          its other properties
+      edges_<type>_<relation>_<type>.metta  each relation between typed entities, with its properties
+pln/pln_atomspace.metta  PLN atoms (: name (Pred subj obj) (STV strength confidence)): the stated facts with their
+      truth values from every paper, then the facts PLN inferred from them
+"""
+
+
+def _pln_atomspace(run: Path | None) -> str:
+    """The PLN atomspace of one run, or of all papers, built now; '' when PLN is off."""
+    try:
+        from pln import PLNModule
+        from pln.integration.api_routes import _doc_ids, _get_unified_pln, _pln_lock
+        with _pln_lock:                                  # PeTTa is not thread-safe
+            if run:
+                pln = PLNModule.from_env()
+                dbs = [str(db) for doc in _doc_ids(run)                       # truth values, as the PLN tab
+                       for db in sorted((_ROOT / "data" / "staging").glob(f"{doc.replace('/', '_').replace(':', '_')}_*.db"))]
+                pln.load_paper(run, staging_db=dbs)
+            else:
+                pln = _get_unified_pln()
+            if pln is None or not pln.enabled:
+                return ""
+            stated, inferred = pln.original_atoms(), pln.inferred()
+    except Exception as e:
+        return f"; PLN atomspace unavailable: {e}\n"
+    return "\n".join([f"; PLN atomspace — {len(pln.papers())} paper(s)",
+                      "; Format: (: name (Pred subj obj) (STV strength confidence))",
+                      f"; Stated facts ({len(stated)})", *stated,
+                      f"; Inferred facts ({len(inferred)})", *inferred]) + "\n"
+
+
+def _run_for(paper: str) -> Path | None:
+    """The run folder a paper filter names (a run folder's name or a paper ID); None when there is none."""
+    from src.publish.output_layer import run_dirs_for
+    kg_root = _ROOT / "data" / "kg_output"
+    run = kg_root / Path(paper).name
+    return run if run.is_dir() else next(iter(run_dirs_for(paper, kg_root)), None)
+
+
+def _pln_json(text: str) -> dict:
+    """The PLN atomspace text as {'stated': […], 'inferred': […]}, each atom with its STV."""
+    from pln.writer.pln_writer import _parse_atom
+    out, part = {'stated': [], 'inferred': []}, 'stated'
+    for line in text.splitlines():
+        if line.startswith('; Inferred facts'):
+            part = 'inferred'
+        elif not line.startswith(';') and (a := _parse_atom(line)):
+            out[part].append(a)
+    return out
+
+
+def _atomspace_zip(paper: str) -> bytes | None:
+    """Nodes with their definitions, typed edges and the PLN atomspace, of one paper's run or of all papers."""
+    kg_root = _ROOT / "data" / "kg_output"
+    run = _run_for(paper) if paper else None
+    if paper and run is None:
+        return None
+    kg_dir = run / "metta" if run else kg_root / "unified_metta" / "metta"
+    if not kg_dir.is_dir():
+        return None
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("README.txt", _ATOMSPACE_README)
+        for f in sorted(kg_dir.rglob("*.metta")):
+            zf.write(f, Path("kg") / f.relative_to(kg_dir))
+        pln = _pln_atomspace(run)
+        if pln:
+            zf.writestr("pln/pln_atomspace.metta", pln)
+    return buf.getvalue()
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
@@ -191,6 +265,31 @@ async def export_unified(body: dict):
     db = body.get("db", "metta")
     fmt = body.get("format", "json")
     paper = body.get("paper", "")
+
+    if fmt == "atomspace":
+        import asyncio
+        data = await asyncio.to_thread(_atomspace_zip, paper)
+        if data is None:
+            return JSONResponse({"error": "No MeTTa output found"}, status_code=404)
+        name = f"atomspace_{Path(paper).name or 'all_papers'}.zip"
+        return StreamingResponse(io.BytesIO(data), media_type="application/zip",
+                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    if db == "pln":                                      # the PLN atoms: stated facts, then inferred ones
+        import asyncio
+        run = _run_for(paper) if paper else None
+        if paper and run is None:
+            return JSONResponse({"error": f"No run found for {paper}"}, status_code=404)
+        text = await asyncio.to_thread(_pln_atomspace, run)
+        if not text:
+            return JSONResponse({"error": "PLN is off"}, status_code=404)
+        name = f"pln_atomspace_{run.name if run else 'all_papers'}"
+        if fmt == "json":
+            data, media, name = json.dumps(_pln_json(text), indent=2).encode(), "application/json", name + ".json"
+        else:
+            data, media, name = text.encode(), "text/plain", name + ".metta"
+        return StreamingResponse(io.BytesIO(data), media_type=media,
+                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     conn = _get_conn(db)
     if not conn:
