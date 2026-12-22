@@ -9,6 +9,7 @@ import requests
 from typing import Optional
 from urllib.parse import quote
 
+from src.postextraction.lookup_cache import PersistentCache
 from src.postextraction.name_matching import match_quality, normalize_term, spell_greek, term_key, tokens, EXACT, NONE
 from src.sentences import split_sentences
 import threading
@@ -108,7 +109,7 @@ _NCBI_BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 _OLS_BASE  = "https://www.ebi.ac.uk/ols4/api"
 
 # OLS4 in-process cache — avoids redundant API calls for repeated terms.
-_ols4_cache: dict = {}
+_ols4_cache = PersistentCache("ols4_cache")
 
 
 # Short abbreviations (≤2 words) that fail OLS4 lookup are expanded via LLM using the evidence sentence, then retried.
@@ -915,7 +916,7 @@ _OLS4_IRI_TEMPLATE: dict = {
     "pw":        "http://purl.obolibrary.org/obo/PW_{bare}",
 }
 
-_external_id_label_cache: dict = {}
+_external_id_label_cache = PersistentCache("external_id_label_cache")
 
 
 def _external_id_label(canonical_id: str, timeout: int = _TIMEOUT) -> str:
@@ -979,7 +980,7 @@ def _ols4_search(text: str, ontologies: list, timeout: int = _TIMEOUT) -> Option
     return result
 
 
-_candidates_cache: dict = {}
+_candidates_cache = PersistentCache("candidates_cache")
 _pick_cache: dict = {}
 
 
@@ -1161,8 +1162,8 @@ def _ols4_search_uncached(text: str, ontologies: list, timeout: int = _TIMEOUT) 
 
 # ── NCBI eSearch: genes, variants, taxonomy ──────────────────────────────────
 
-_ensembl_label_cache: dict = {}
-_ensembl_search_cache: dict = {}
+_ensembl_label_cache = PersistentCache("ensembl_label_cache")
+_ensembl_search_cache = PersistentCache("ensembl_search_cache")
 
 
 _GENE_SUFFIX_STRIP = re.compile(
@@ -1438,7 +1439,7 @@ def _ncbi_gene_summary(gene_id: str, timeout: int = _TIMEOUT) -> tuple:
     return ("", "")
 
 
-_ncbi_to_ensembl_cache: dict = {}
+_ncbi_to_ensembl_cache = PersistentCache("ncbi_to_ensembl_cache")
 
 
 def _ncbi_gene_to_ensembl(ncbi_gene_id: str, timeout: int = _TIMEOUT) -> str:
@@ -1552,7 +1553,7 @@ def _uniprot_search(text: str, species: str = "Homo sapiens", timeout: int = _TI
     return None
 
 
-_rxnorm_name_cache: dict = {}
+_rxnorm_name_cache = PersistentCache("rxnorm_name_cache")
 
 
 def _rxnorm_name(rxcui: str, timeout: int = _TIMEOUT) -> str:
@@ -1610,7 +1611,7 @@ def _hmdb_search(_text: str, _timeout: int = _TIMEOUT) -> Optional[str]:
     return None
 
 
-_taxon_search_cache: dict = {}
+_taxon_search_cache = PersistentCache("taxon_search_cache")
 _ABBREV_BINOMIAL_RE = re.compile(r"^([A-Z])\.\s*([a-z][a-z-]+)$")
 
 
@@ -2084,9 +2085,43 @@ _MOLECULAR = {"gene", "protein", "variant"}
 _NOT_A_MOLECULE = {"go", "cl", "uberon"}     # processes and functions, cell types, anatomy
 
 
+# Places, cells and states: never a molecule, chemical or organism.
+_NOT_MOLECULAR_TYPES = {"ANATOMY", "TISSUE", "CELL_TYPE", "CELLULAR_COMPONENT", "DEVELOPMENTAL_STAGE",
+                        "DISEASE", "CANCER", "PHENOTYPE", "SYMPTOM", "THREE_D_GENOME_STRUCTURE"}
+_mesh_kind_cache = PersistentCache("mesh_kind_cache")
+
+
+def _mesh_kind(cid: str) -> Optional[str]:
+    """Kind of a MeSH supplementary record (C-number) from its MeSH record type: 'chemical', 'organism' or None."""
+    local = cid.split(":", 1)[1] if ":" in cid else ""
+    if _ontology_prefix_of(cid) != "mesh" or not local.startswith("C"):
+        return None
+    if local in _mesh_kind_cache:
+        return _mesh_kind_cache[local] or None
+    try:
+        r = _http_get(f"https://id.nlm.nih.gov/mesh/{local}.json", timeout=10)
+        r.raise_for_status()
+        t = str(r.json().get("@type", ""))
+    except Exception:
+        return None                                       # unknown: not cached, no conflict
+    kind = "chemical" if t.endswith("SCR_Chemical") else "organism" if t.endswith("SCR_Organism") else ""
+    _mesh_kind_cache[local] = kind
+    return kind or None
+
+
+def _kind_doubt(entity_type: str, cid: str) -> bool:
+    """A place, cell or state given a molecule, chemical or organism ID. Either the ID or the LLM's type is
+    wrong ('chr 8' -> a MeSH chemical; 'Spirochaetaes' typed CELL_TYPE -> the right taxon), so it goes to review."""
+    if entity_type not in _NOT_MOLECULAR_TYPES or not cid or ":" not in cid:
+        return False
+    kind = _PREFIX_FAMILY.get(_ontology_prefix_of(cid)) or _mesh_kind(cid)
+    return kind in ("gene", "chemical", "organism", "variant") or (
+        kind == "protein" and entity_type != "CELLULAR_COMPONENT")                # a complex is a component
+
+
 def _kind_conflict(entity_type: str, cid: str) -> bool:
-    """ID is a different kind of thing (gene given a ChEBI ID, protein given a GO function or cell type).
-    Complexes keep GO terms: GO names complexes too."""
+    """ID is a different kind of thing (gene given a ChEBI ID, protein given a GO function or cell type,
+    ). Complexes keep GO terms: GO names complexes too."""
     if entity_type in ("GENE", "PROTEIN") and cid and ":" in cid and _ontology_prefix_of(cid).lower() in _NOT_A_MOLECULE:
         return True
     t = _TYPE_FAMILY.get(entity_type)
@@ -2095,6 +2130,13 @@ def _kind_conflict(entity_type: str, cid: str) -> bool:
         return False
     group = lambda f: "molecular" if f in _MOLECULAR else f
     return group(t) != group(p)
+
+
+def _case_folded_symbol(text: str, label: str) -> bool:
+    """A lowercase word matched to a one-word symbol with a capital right after a lowercase letter
+    ('sera' vs 'serA'; not 'self-management' vs 'Self-Management')."""
+    return (bool(text) and " " not in label and text == text.lower() and text.lower() == label.lower()
+            and bool(re.search(r"[a-z][A-Z]", label)))
 
 
 def _organism_conflict(cid: str, species: str, molecular: bool = True) -> bool:
@@ -2182,10 +2224,18 @@ def normalize_entity(
                 return gene
         return {"canonical_id": f"TEXT:{_slug(text)}", "canonical_name": "", "id_source": "fuzzy",
                 "ontology_prefix": "", "needs_review": True, "source_url": "", "network_degraded": True}
+    if _case_folded_symbol(_clean_name(text), result.get("canonical_name", "")):
+        logger.info("Rejected %s for %r: matches the symbol %r only by case", result["canonical_id"], text,
+                    result["canonical_name"])
+        return {"canonical_id": f"TEXT:{_slug(text)}", "canonical_name": "", "id_source": "fuzzy",
+                "ontology_prefix": "", "needs_review": True, "source_url": "", "case_mismatch": result["canonical_id"]}
     if _kind_conflict(entity_type, result.get("canonical_id", "")):
         logger.info("Rejected %s for %r: not a %s", result["canonical_id"], text, entity_type)
         return {"canonical_id": f"TEXT:{_slug(text)}", "canonical_name": "", "id_source": "fuzzy",
                 "ontology_prefix": "", "needs_review": True, "source_url": "", "kind_mismatch": result["canonical_id"]}
+    if _kind_doubt(entity_type, result.get("canonical_id", "")):
+        logger.info("Review %s for %r: not the kind of thing a %s is", result["canonical_id"], text, entity_type)
+        result = {**result, "needs_review": True, "kind_doubt": result["canonical_id"]}
     if species and _organism_conflict(result.get("canonical_id", ""), species, fam in _MOLECULAR):
         logger.info("Rejected %s for %r: made for another organism than %s", result["canonical_id"], text, species)
         return {"canonical_id": f"TEXT:{_slug(text)}", "canonical_name": "", "id_source": "fuzzy",
@@ -2539,7 +2589,7 @@ _PUBTATOR_TYPE: dict = {
 
 # MeSH tree prefixes for dietary/food headings — corrects SMALL_MOLECULE misclassifications.
 _MESH_FOOD_TREE_PREFIXES = ("G07.203.650", "E02.642", "J02")
-_mesh_tree_cache: dict = {}
+_mesh_tree_cache = PersistentCache("mesh_tree_cache")
 
 
 def _mesh_tree_numbers(mesh_id: str, timeout: int = _TIMEOUT) -> list:
@@ -2609,7 +2659,7 @@ _NAMESPACE_COMPATIBLE = {
     "PHENOTYPE": _DISEASE_LIKE_TYPES,
 }
 _POPULATION_WORDS = re.compile(r"\b(population|strain|stock|cohort)s?\b", re.I)
-_ols_term_cache: dict = {}
+_ols_term_cache = PersistentCache("ols_term_cache")
 
 
 def _ols_term_info(canonical_id: str, timeout: int = _TIMEOUT) -> tuple:
@@ -2836,10 +2886,13 @@ def normalize_record(record: dict, annotated_chunk: dict) -> dict:
                or _type_name_only(object_name, object_type))
 
     review_reason = ""
-    if subj_norm["needs_review"]:
-        review_reason += f"subject '{subject_name}' not normalized; "
-    if obj_norm["needs_review"]:
-        review_reason += f"object '{object_name}' not normalized"
+    for side, name, norm, etype in (("subject", subject_name, subj_norm, subject_type),
+                                    ("object", object_name, obj_norm, object_type)):
+        if norm.get("kind_doubt"):
+            review_reason += f"{side} '{name}' ID {norm['kind_doubt']} is not a {etype}; "
+        elif norm["needs_review"]:
+            review_reason += f"{side} '{name}' not normalized; "
+    review_reason = review_reason.rstrip("; ")
 
     return {
         **record,
