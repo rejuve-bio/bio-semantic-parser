@@ -25,6 +25,25 @@ def _scope(record: dict) -> str:
     return "; ".join(p for p in parts if p) or "none stated"
 
 
+_NAME_HINT = ("the entity's name only, copied from the text without extra words "
+              "(e.g. 'gene a is' -> 'gene', 'SIRT6 overexpression' -> 'SIRT6'); keep words that name its state "
+              "or kind ('altered intercellular communication', 'disabled macroautophagy', "
+              "'immunotherapeutic interventions'); the same name if it is already right")
+
+
+def _fix_names(record: dict, data: dict) -> dict:
+    from src.postextraction.name_trim import shorter_name
+    """Use the validator's subject/object names when they are the current name without extra words."""
+    out = {}
+    for side in ("subject", "object"):
+        cur = str(record.get(f"{side}_name") or "")
+        new = str(data.get(f"{side}_name") or "").strip()
+        if shorter_name(cur, new):
+            out[f"{side}_name"] = new
+            out.setdefault(f"{side}_span", record.get(f"{side}_span") or cur)
+    return out
+
+
 def _taxonomy_definition(relation: str) -> str:
     """Return definition + not_this for the given relation type."""
     try:
@@ -76,6 +95,9 @@ TASK: Verify this extraction across 5 dimensions. For each, answer true/false an
 
 Return ONLY this JSON:
 {{
+  "subject_name": "<{_NAME_HINT}>",
+  "object_name": "<{_NAME_HINT}>",
+
   "subject_correct": true | false,
   "subject_issue": "<empty string if correct, or describe the problem>",
 
@@ -175,6 +197,7 @@ def validate(record: dict, source_text: str) -> dict:
 
     return {
         **record,
+        **_fix_names(record, data),
         # Five dimension results
         "val_subject_correct":    data.get("subject_correct",  True),
         "val_object_correct":     data.get("object_correct",   True),
@@ -231,6 +254,7 @@ def _build_batch_prompt(items: list) -> list:
         "{\n  \"results\": [\n"
         "    {\n"
         "      \"index\": 1,\n"
+        f"      \"subject_name\": \"<{_NAME_HINT}>\", \"object_name\": \"<...>\",\n"
         "      \"subject_correct\": true|false, \"subject_issue\": \"\",\n"
         "      \"object_correct\": true|false, \"object_issue\": \"\",\n"
         "      \"relation_correct\": true|false, \"relation_issue\": \"\",\n"
@@ -288,6 +312,7 @@ def _apply_verdict(record: dict, data: dict) -> dict:
 
     return {
         **record,
+        **_fix_names(record, data),
         "val_subject_correct":    data.get("subject_correct",  True),
         "val_object_correct":     data.get("object_correct",   True),
         "val_relation_correct":   data.get("relation_correct", True),
