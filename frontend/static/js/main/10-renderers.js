@@ -848,10 +848,15 @@ function renderOutput(d) {
 
   // Card 1: Paper graph
   if (d.graph_html) {
+    // One graph: with both formats the Neo4j and MeTTa outputs hold the same facts
+    const both = (d.neo4j_edges||0) > 0 && (d.metta_edges||0) > 0;
+    const onlyMetta = !(d.neo4j_edges > 0) && (d.metta_edges||0) > 0;
     cards.push({
       icon:'◈', label:'Paper Graph',
-      meta:`${d.neo4j_edges||0} edges · ${d.neo4j_nodes||0} nodes`,
-      badge:'Neo4j', badgeCls:'oc-neo4j',
+      meta: onlyMetta ? `${d.metta_edges||0} edges · ${d.metta_nodes||0} nodes`
+                      : `${d.neo4j_edges||0} edges · ${d.neo4j_nodes||0} nodes`,
+      badge: both ? 'Neo4j + MeTTa' : onlyMetta ? 'MeTTa' : 'Neo4j',
+      badgeCls: onlyMetta ? 'oc-metta' : 'oc-neo4j',
       src: fileUrl(d.graph_html), title:'Paper Knowledge Graph',
     });
   }
@@ -879,15 +884,6 @@ function renderOutput(d) {
       src: fileUrl(d.ver_html), title:'MeTTa Verification Report',
     });
   }
-
-  // Card: Inline verification summary
-  cards.push({
-    icon:'≡', label:'Inline Summary',
-    meta:`${d.verified||0}/${d.total||0} triples`,
-    badge:'Verify', badgeCls:'oc-verify',
-    src: null, title:'Inline Verification',
-    inline: true,
-  });
 
   // Card: Manage Triples (inline editor for staging DB)
   if (d.staging_db) {
