@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from src.llm_client import call_llm, parse_json, MODEL as _MODEL
 from src.postextraction import entity_normalization as en
+from src.postextraction.lookup_cache import PersistentCache
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +24,8 @@ _PREFIX_ALIAS  = {"msh": "mesh", "nci": "ncit", "ncbi_taxon": "ncbitaxon", "wiki
 _WD_XREF_PROPS = {"P486": "mesh", "P2892": "umls", "P5270": "mondo", "P699": "doid", "P686": "go",
                   "P3841": "hp", "P1748": "ncit", "P683": "chebi", "P685": "ncbitaxon", "P1554": "uberon"}
 
-_xref_cache: dict = {}
-_definition_cache: dict = {}
+_xref_cache = PersistentCache("xref_cache")
+_definition_cache = PersistentCache("definition_cache")
 _verdict_cache: dict = {}
 
 
@@ -58,8 +59,46 @@ def _wikidata(qid: str) -> dict:
     return (r.json().get("entities") or {}).get(qid, {}) if r.ok else {}
 
 
+_ALIGN_LOCAL = os.getenv("ALIGN_LOCAL_CONCEPTS", "false").lower() == "true"
+
+
+def concept_id(r: dict, side: str) -> str:
+    """The concept a side names: its ID, or for an unresolved name its local ID, so names with no
+    ontology ID align with their same-meaning concepts too ('' for a name without letters)."""
+    cid = r.get(f"{side}_id", "")
+    if _resolved(cid) or not _ALIGN_LOCAL:
+        return cid if _resolved(cid) else ""
+    name = r.get(f"{side}_name") or ""
+    if not any(ch.isalpha() for ch in name):
+        return ""
+    from src.postextraction.local_concepts import local_id
+    return r.get(f"{side}_local_id") or local_id(r.get("document_id", ""), name)
+
+
+def is_local(cid: str) -> bool:
+    return str(cid).startswith("LOCAL:")
+
+
+def rank(cid: str) -> int:
+    """Ontology rank; a local ID ranks below every ontology, so a real ID always wins a merge."""
+    return 10_000 if is_local(cid) else en._ontology_rank(en._ontology_prefix_of(cid))
+
+
+def set_concept(r: dict, side: str, rec: dict) -> None:
+    """Point a side at a merged concept: a real ID's fields, or a shared local ID."""
+    if is_local(rec.get("id", "")):
+        r[f"{side}_local_id"] = rec["id"]
+        return
+    for f in _FIELDS:
+        if rec.get(f):
+            r[f"{side}_{f}"] = rec[f]
+    r.pop(f"{side}_local_id", None)
+
+
 def _lookup(cid: str) -> tuple:
     """(cross-reference keys, definition) for a concept."""
+    if is_local(cid):
+        return set(), ""
     if cid in _xref_cache:
         return _xref_cache[cid], _definition_cache.get(cid, "")
     e0, xrefs, definition = en._net_errors(), set(), ""
@@ -110,17 +149,17 @@ def _collect(records: list) -> dict:
     concepts: dict = {}
     for r in records:
         for side in ("subject", "object"):
-            cid = r.get(f"{side}_id", "")
-            if not _resolved(cid):
+            cid = concept_id(r, side)
+            if not cid:
                 continue
             c = concepts.setdefault(cid, {
                 "id": cid, "key": _key(cid), "prefix": en._ontology_prefix_of(cid),
-                "rank": en._ontology_rank(en._ontology_prefix_of(cid)),
+                "rank": rank(cid),
                 "fam": en._PREFIX_FAMILY.get(en._ontology_prefix_of(cid))
                        or en._TYPE_FAMILY.get(str(getattr(r.get(f"{side}_type"), "value", r.get(f"{side}_type"))), "concept"),
                 "label": r.get(f"{side}_canonical_name") or r.get(f"{side}_name") or "",
                 "names": set(), "evidence": [], "mentions": 0,
-                "rec": {f: r.get(f"{side}_{f}") for f in _FIELDS},
+                "rec": {**{f: r.get(f"{side}_{f}") for f in _FIELDS}, "id": cid},
             })
             c["mentions"] += 1
             c["names"].add(r.get(f"{side}_name") or "")
@@ -241,7 +280,7 @@ def _blocked(a: dict, b: dict) -> str:
     """Rule-based reasons two concepts can never be the same."""
     if a["fam"] != b["fam"]:
         return "different kinds"
-    if a["prefix"] == b["prefix"]:
+    if a["prefix"] == b["prefix"] and not is_local(a["id"]):
         return "two terms of the same ontology"
     for x, y in ((a, b), (b, a)):
         if any(en._drops_negation(n, m) for n in x["names"] for m in y["names"]):
@@ -266,11 +305,8 @@ def _describe(c: dict) -> str:
             f'  Written in the paper as: {names}\n  Sentence(s): {ev or "(none)"}')
 
 
-def _verify(a: dict, b: dict) -> dict:
-    """LLM classifies the relation between two concepts; only SAME is merged."""
-    key = tuple(sorted((a["id"], b["id"])))
-    if key in _verdict_cache:
-        return _verdict_cache[key]
+def _ask(a: dict, b: dict) -> dict:
+    """One LLM verdict on how A relates to B (None when the call fails)."""
     prompt = (
         "Two concepts were found in the same paper. Using their ontology definitions and how the paper uses "
         "them, how is A related to B?\n\n"
@@ -285,15 +321,60 @@ def _verify(a: dict, b: dict) -> dict:
         "Say SAME only if merging them into one node would lose no meaning. If unsure, say DIFFERENT.\n"
         'Return ONLY JSON: {"relation": "<one label>", "reason": "<one sentence>"}'
     )
-    verdict = {"relation": "DIFFERENT", "reason": "check failed"}
     try:
         data = parse_json(call_llm([{"role": "user", "content": prompt}], model=_MODEL, temperature=0.0))
         rel = str(data.get("relation", "")).strip().upper()
         if rel in ("SAME", "BROADER", "NARROWER", "RELATED", "OPPOSITE", "DIFFERENT"):
-            verdict = {"relation": rel, "reason": str(data.get("reason", ""))[:300]}
-            _verdict_cache[key] = verdict
+            return {"relation": rel, "reason": str(data.get("reason", ""))[:300]}
     except Exception as e:
         logger.warning("Concept check failed for %r vs %r: %s", a["id"], b["id"], e)
+    return None
+
+
+def _short(c: dict) -> bool:
+    """A short symbol ('M1', 'TAP'): many concepts share it."""
+    t = en.tokens(c.get("label", ""))
+    return len(t) == 1 and len(t[0]) <= 3
+
+
+def _share_word(a: dict, b: dict) -> bool:
+    words = lambda c: {t for n in set(c.get("names") or ()) | {c.get("label", "")} for t in en.tokens(n)}
+    return bool(words(a) & words(b))
+
+
+def _doubtful(a: dict, b: dict) -> bool:
+    """No shared word between the two concepts' names, or one is a short symbol."""
+    return _short(a) or _short(b) or not _share_word(a, b)
+
+
+def _short_fits(s: dict, o: dict) -> bool:
+    """The paper's sentence supports the other concept as the meaning of the short symbol."""
+    ev = (s.get("evidence") or [""])[0]
+    syns = "; ".join(sorted(o.get("names", ())))
+    return bool(ev) and en._confirm_close(s["label"], s.get("type", ""), ev, o["id"], o.get("label", ""), syns)
+
+
+def _verify(a: dict, b: dict) -> dict:
+    """LLM classifies the relation between two concepts; only SAME is merged. A doubtful SAME (no shared
+    word, or a short symbol) must hold with A and B swapped, and a short symbol must fit its sentence.
+    A local concept (no database record) sharing no word with the other is never SAME on the LLM's word alone."""
+    key = tuple(sorted((a["id"], b["id"])))
+    if key in _verdict_cache:
+        return _verdict_cache[key]
+    if (is_local(a["id"]) or is_local(b["id"])) and not _share_word(a, b):
+        return {"relation": "DIFFERENT", "reason": "local concept with no shared word: no database to confirm it"}
+    verdict = _ask(a, b)
+    if verdict and verdict["relation"] == "SAME" and _doubtful(a, b):
+        again = _ask(b, a)
+        if not again:
+            verdict = None
+        elif again["relation"] != "SAME":
+            verdict = {"relation": "DIFFERENT", "reason": "not SAME with A and B swapped: " + again["reason"]}
+        elif any(_short(s) and not _short_fits(s, o) for s, o in ((a, b), (b, a))):
+            verdict = {"relation": "DIFFERENT", "reason": "short symbol: the sentence does not support this meaning"}
+    if not verdict:
+        return {"relation": "DIFFERENT", "reason": "check failed"}
+    _verdict_cache[key] = verdict
     return verdict
 
 
@@ -379,13 +460,12 @@ def align_concepts(records: list) -> list:
             reason_for.setdefault(x, d)
     for r in records:
         for side in ("subject", "object"):
-            old = r.get(f"{side}_id", "")
+            old = concept_id(r, side)
             keep = target.get(old)
             if not keep:
                 continue
             winner = concepts[keep]["rec"]
-            for f in _FIELDS:
-                r[f"{side}_{f}"] = winner[f]
+            set_concept(r, side, winner)
             r[f"{side}_synonyms"] = _merged_synonyms(winner.get("synonyms"), concepts[old]["rec"].get("synonyms"),
                                                      sorted(concepts[old]["names"]))
             r[f"{side}_aliases"] = sorted({*r.get(f"{side}_aliases", []), old})
